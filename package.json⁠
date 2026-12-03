@@ -1,0 +1,14 @@
+{
+  "name": "anti-raid-bot",
+  "version": "3.0.0",
+  "description": "Private Discord anti-raid moderation bot",
+  "main": "src/index.js",
+  "scripts": {
+    "start": "node src/index.js",
+    "deploy": "node src/deploy-commands.js"
+  },
+  "dependencies": {
+    "discord.js": "^14.19.3",
+    "dotenv": "^16.4.7"
+  }
+}
