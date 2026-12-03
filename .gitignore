@@ -1,0 +1,21 @@
+# 環境変数・秘密情報（.env.example は除外しない）
+.env
+.env.*
+!.env.example
+
+# 依存パッケージ
+node_modules/
+
+# サーバーデータ・処罰履歴
+data/*.json
+
+# ログファイル
+*.log
+logs/
+npm-debug.log*
+yarn-debug.log*
+yarn-error.log*
+
+# OS・エディタ関連の不要ファイル
+.DS_Store
+Thumbs.db
