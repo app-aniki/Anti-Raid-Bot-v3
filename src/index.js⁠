@@ -1,0 +1,285 @@
+require('dotenv').config();
+const {
+  Client,
+  GatewayIntentBits,
+  PermissionsBitField,
+  EmbedBuilder,
+  AuditLogEvent,
+} = require('discord.js');
+const config = require('./config');
+const store = require('./store');
+
+const client = new Client({
+  intents: [
+    GatewayIntentBits.Guilds,
+    GatewayIntentBits.GuildMembers,
+    GatewayIntentBits.GuildMessages,
+    GatewayIntentBits.MessageContent,
+    GatewayIntentBits.GuildModeration,
+  ],
+});
+
+const messageTracker = new Map();
+const joinTracker = new Map();
+const channelCreateTracker = new Map();
+
+function isExempt(member, guildConfig) {
+  if (!member) return true;
+  if (member.user?.bot) return true;
+  if (member.id === member.guild.ownerId) return true;
+  if (member.permissions.has(PermissionsBitField.Flags.Administrator)) return true;
+  if (member.permissions.has(PermissionsBitField.Flags.ManageGuild)) return true;
+  if (guildConfig.whitelist?.includes(member.id)) return true;
+  return false;
+}
+
+async function sendLog(guild, guildConfig, embed) {
+  if (!guildConfig.logChannelId) return;
+  try {
+    const ch = await guild.channels.fetch(guildConfig.logChannelId).catch(() => null);
+    if (ch && ch.isTextBased()) {
+      await ch.send({ embeds: [embed] });
+    }
+  } catch (err) {
+    console.error('ログ送信エラー:', err);
+  }
+}
+
+async function punishMember(member, reason, minutes, guildConfig) {
+  if (!member || !member.moderatable) return false;
+  const caseId = `CASE-${Date.now().toString(36).toUpperCase()}`;
+
+  // 先に処罰を実行してから通知・記録する
+  try {
+    await member.timeout(minutes * 60 * 1000, `${reason} (${caseId})`);
+  } catch (err) {
+    console.error('タイムアウト実行エラー:', err);
+    return false;
+  }
+
+  store.add(member.guild.id, member.id, { caseId, action: 'timeout', minutes, reason });
+  const risk = store.addScore(member.guild.id, member.id, 25, reason);
+  store.createCase({
+    id: caseId,
+    guildId: member.guild.id,
+    userId: member.id,
+    action: 'timeout',
+    minutes,
+    reason,
+  });
+
+  // DM通知（失敗しても処理は止めない）
+  await member
+    .send(
+      `サーバー「${member.guild.name}」の自動荒らし対策により、${minutes}分間のタイムアウトが適用されました。\n理由: ${reason}\nケースID: ${caseId}`
+    )
+    .catch(() => {});
+
+  const embed = new EmbedBuilder()
+    .setColor(0xe74c3c)
+    .setTitle('🛡️ 自動モデレーション実行')
+    .addFields(
+      { name: '対象ユーザー', value: `${member.user.tag} (${member.id})`, inline: true },
+      { name: '処置', value: `タイムアウト (${minutes}分)`, inline: true },
+      { name: 'ケースID', value: caseId, inline: true },
+      { name: '理由', value: reason },
+      { name: '累積リスクスコア', value: `${risk.points} / 100` }
+    )
+    .setTimestamp();
+
+  await sendLog(member.guild, guildConfig, embed);
+  return true;
+}
+
+client.once('ready', () => {
+  console.log(`ログイン完了: ${client.user.tag}`);
+});
+
+// 1. 新規参加・レイド検知
+client.on('guildMemberAdd', async (member) => {
+  const guild = member.guild;
+  const cfg = config.get(guild.id);
+  const now = Date.now();
+
+  const joins = (joinTracker.get(guild.id) || []).filter((t) => now - t < cfg.joinWindowMs);
+  joins.push(now);
+  joinTracker.set(guild.id, joins);
+
+  if (joins.length >= cfg.joinLimit && !cfg.raidMode) {
+    config.update(guild.id, { raidMode: true });
+    const embed = new EmbedBuilder()
+      .setColor(0xff0000)
+      .setTitle('🚨 レイド検知：レイドモードを自動有効化しました')
+      .setDescription(
+        `${cfg.joinWindowMs / 1000}秒以内に${joins.length}人の連続参加を検知しました。新規参加者を自動制限します。`
+      )
+      .setTimestamp();
+    await sendLog(guild, cfg, embed);
+  }
+
+  const latestCfg = config.get(guild.id);
+  if (latestCfg.raidMode && !isExempt(member, latestCfg)) {
+    await punishMember(
+      member,
+      'レイドモード有効中の新規参加制限',
+      latestCfg.newcomerHoldMinutes,
+      latestCfg
+    );
+  }
+});
+
+// 2. メッセージ監視（スパム・大量メンション・招待リンク）
+client.on('messageCreate', async (message) => {
+  if (!message.guild || message.author.bot) return;
+  const member = message.member;
+  const cfg = config.get(message.guild.id);
+  if (isExempt(member, cfg)) return;
+
+  // 招待リンク検知
+  if (cfg.antiInvites && /(discord\.gg\/|discord\.com\/invite\/)/i.test(message.content)) {
+    await message.delete().catch(() => {});
+    await punishMember(member, '無許可のDiscord招待リンク投稿', cfg.timeoutMinutes, cfg);
+    return;
+  }
+
+  // 大量メンション検知
+  const mentionCount = message.mentions.users.size + message.mentions.roles.size;
+  if (cfg.antiMentions && mentionCount >= cfg.mentionLimit) {
+    await message.delete().catch(() => {});
+    await punishMember(
+      member,
+      `大量メンション検知 (${mentionCount}件)`,
+      cfg.timeoutMinutes,
+      cfg
+    );
+    return;
+  }
+
+  // 連続投稿（スパム）検知
+  if (cfg.antiSpam) {
+    const key = `${message.guild.id}:${message.author.id}`;
+    const now = Date.now();
+    const timestamps = (messageTracker.get(key) || []).filter((t) => now - t < cfg.spamWindowMs);
+    timestamps.push(now);
+    messageTracker.set(key, timestamps);
+
+    if (timestamps.length >= cfg.spamLimit) {
+      messageTracker.delete(key);
+      await message.delete().catch(() => {});
+      await punishMember(
+        member,
+        `短時間の連続投稿スパム (${timestamps.length}件/${cfg.spamWindowMs / 1000}秒)`,
+        cfg.timeoutMinutes,
+        cfg
+      );
+    }
+  }
+});
+
+// 3. チャンネル大量作成（Nuke対策）
+client.on('channelCreate', async (channel) => {
+  if (!channel.guild) return;
+  const guild = channel.guild;
+  const cfg = config.get(guild.id);
+
+  const logs = await guild
+    .fetchAuditLogs({ type: AuditLogEvent.ChannelCreate, limit: 1 })
+    .catch(() => null);
+  const entry = logs?.entries.first();
+  if (!entry || !entry.executor) return;
+
+  const member = await guild.members.fetch(entry.executor.id).catch(() => null);
+  if (isExempt(member, cfg)) return;
+
+  const key = `${guild.id}:${entry.executor.id}`;
+  const now = Date.now();
+  const times = (channelCreateTracker.get(key) || []).filter(
+    (t) => now - t < cfg.channelCreateWindowMs
+  );
+  times.push(now);
+  channelCreateTracker.set(key, times);
+
+  if (times.length >= cfg.channelCreateLimit) {
+    channelCreateTracker.delete(key);
+    await punishMember(
+      member,
+      `短時間の大量チャンネル作成検知 (${times.length}件)`,
+      60,
+      cfg
+    );
+  }
+});
+
+// 4. スラッシュコマンド処理
+client.on('interactionCreate', async (interaction) => {
+  if (!interaction.isChatInputCommand() || interaction.commandName !== 'antiraid') return;
+  const sub = interaction.options.getSubcommand();
+  const guildId = interaction.guild.id;
+  const cfg = config.get(guildId);
+
+  if (sub === 'status') {
+    const embed = new EmbedBuilder()
+      .setColor(0x3498db)
+      .setTitle('🛡️ Anti-Raid Bot v3 設定状況')
+      .addFields(
+        { name: 'ログチャンネル', value: cfg.logChannelId ? `<#${cfg.logChannelId}>` : '未設定', inline: true },
+        { name: 'レイドモード', value: cfg.raidMode ? '🔴 有効' : '🟢 無効', inline: true },
+        { name: 'スパム対策', value: cfg.antiSpam ? 'ON' : 'OFF', inline: true },
+        { name: 'メンション対策', value: cfg.antiMentions ? 'ON' : 'OFF', inline: true },
+        { name: '招待リンク対策', value: cfg.antiInvites ? 'ON' : 'OFF', inline: true },
+        { name: 'ホワイトリスト人数', value: `${cfg.whitelist.length}人`, inline: true }
+      );
+    return interaction.reply({ embeds: [embed], ephemeral: true });
+  }
+
+  if (sub === 'logchannel') {
+    const ch = interaction.options.getChannel('channel');
+    config.update(guildId, { logChannelId: ch.id });
+    return interaction.reply({ content: `ログ送信先を ${ch} に設定しました。`, ephemeral: true });
+  }
+
+  if (sub === 'raidmode') {
+    const enabled = interaction.options.getBoolean('enabled');
+    config.update(guildId, { raidMode: enabled });
+    return interaction.reply({
+      content: `レイドモードを **${enabled ? '有効' : '無効'}** に切り替えました。`,
+      ephemeral: true,
+    });
+  }
+
+  if (sub === 'toggle') {
+    const feature = interaction.options.getString('feature');
+    const enabled = interaction.options.getBoolean('enabled');
+    config.update(guildId, { [feature]: enabled });
+    return interaction.reply({
+      content: `機能 \`${feature}\` を **${enabled ? 'ON' : 'OFF'}** にしました。`,
+      ephemeral: true,
+    });
+  }
+
+  if (sub === 'whitelist') {
+    const action = interaction.options.getString('action');
+    const user = interaction.options.getUser('user');
+    const list = new Set(cfg.whitelist || []);
+    if (action === 'add') list.add(user.id);
+    else list.delete(user.id);
+    config.update(guildId, { whitelist: [...list] });
+    return interaction.reply({
+      content: `${user.tag} をホワイトリストから${action === 'add' ? '追加' : '削除'}しました。`,
+      ephemeral: true,
+    });
+  }
+
+  if (sub === 'history') {
+    const user = interaction.options.getUser('user');
+    const s = store.score(guildId, user.id);
+    const hist = store.history(guildId, user.id);
+    const lines = hist.slice(0, 5).map((h) => `・[${h.caseId}] ${h.reason} (${h.minutes}分)`).join('\n') || '履歴なし';
+    return interaction.reply({
+      content: `**${user.tag}** のリスクスコア: **${s.points} / 100**\n最近の履歴:\n${lines}`,
+      ephemeral: true,
+    });
+  }
+});
+
+client.login(process.env.DISCORD_TOKEN);
