@@ -1,0 +1,16 @@
+const fs = require('node:fs');
+const path = require('node:path');
+const file = path.join(__dirname, '..', 'data', 'guild-config.json');
+fs.mkdirSync(path.dirname(file), { recursive: true });
+let data = {};
+try { if (fs.existsSync(file)) data = JSON.parse(fs.readFileSync(file, 'utf8')); } catch (e) { console.error('設定ファイル読込エラー:', e); }
+const defaults = {
+  logChannelId: null, antiSpam: true, antiMentions: true, antiInvites: true,
+  spamLimit: 5, spamWindowMs: 5000, mentionLimit: 5, timeoutMinutes: 10,
+  raidMode: false, newcomerHoldMinutes: 5, channelCreateLimit: 4,
+  channelCreateWindowMs: 10000, joinLimit: 8, joinWindowMs: 10000,
+  whitelist: [],
+};
+function get(id) { return { ...defaults, ...(data[id] || {}) }; }
+function update(id, patch) { data[id] = { ...get(id), ...patch }; fs.writeFileSync(file, JSON.stringify(data, null, 2)); return get(id); }
+module.exports = { get, update };
